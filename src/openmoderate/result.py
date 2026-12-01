@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from openmoderate.explain_es import label_reason_es_detailed, moderation_summary_es
+
 
 @dataclass(frozen=True)
 class Label:
@@ -14,6 +16,12 @@ class Label:
     confidence: float
     parent: str | None = None
     threshold: float | None = None
+    matched_prompt_en: str | None = None
+    matched_prompt_es: str | None = None
+    contrast_prompt_en: str | None = None
+    contrast_prompt_es: str | None = None
+    contrast_kind: str | None = None
+    visible_text: str | None = None
 
     @property
     def flagged(self) -> bool:
@@ -45,12 +53,31 @@ class ModerationResult:
                 return label.confidence
         raise KeyError(name)
 
+    def _label_dict(self, label: Label) -> dict[str, Any]:
+        out = asdict(label)
+        if label.matched_prompt_en:
+            out["match"] = {
+                "matched_prompt_en": label.matched_prompt_en,
+                "matched_prompt_es": label.matched_prompt_es,
+                "contrast_prompt_en": label.contrast_prompt_en,
+                "contrast_prompt_es": label.contrast_prompt_es,
+                "contrast_kind": label.contrast_kind,
+            }
+        if label.visible_text:
+            out["visible_text"] = label.visible_text
+        if label.flagged:
+            out["reason_es"] = label_reason_es_detailed(label)
+        return out
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "source": self.source,
             "is_safe": self.is_safe,
-            "violations": [asdict(v) for v in self.violations],
-            "labels": [asdict(label) for label in self.labels],
+            "summary_es": moderation_summary_es(
+                is_safe=self.is_safe, violation_labels=self.violations
+            ),
+            "violations": [self._label_dict(v) for v in self.violations],
+            "labels": [self._label_dict(label) for label in self.labels],
         }
 
     def __repr__(self) -> str:

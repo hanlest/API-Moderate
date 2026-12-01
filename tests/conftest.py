@@ -35,12 +35,24 @@ class FakeEngine:
     def __init__(self, color_to_prompt: dict[tuple[int, int, int], str] | None = None):
         self.color_to_prompt = color_to_prompt or {}
         self.text_calls = 0
+        self._loaded = False
+        self.unload_calls = 0
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._loaded
+
+    def unload(self) -> None:
+        self.unload_calls += 1
+        self._loaded = False
 
     def encode_texts(self, texts):
         self.text_calls += 1
+        self._loaded = True
         return np.stack([_vec(t) for t in texts])
 
     def encode_images(self, images):
+        self._loaded = True
         out = []
         for im in images:
             color = im.getpixel((0, 0))

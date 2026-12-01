@@ -71,13 +71,18 @@ DEFAULT_CATEGORIES: tuple[Category, ...] = (
     Category(
         "sexual_activity",
         (
-            "a pornographic image of people having sex",
-            "an explicit sexual act",
-            "hardcore pornography",
+            "a pornographic image of naked people having sex",
+            "nude people engaging in explicit sexual intercourse",
+            "hardcore pornography with visible genitals during sex",
         ),
         threshold=0.5,
         parent="explicit",
-        description="Depictions of sexual acts.",
+        description="Explicit sexual acts with visible nudity (not clothed people).",
+        negatives=(
+            "people fully clothed wearing shirts dresses and pants",
+            "two fully clothed adults with no nudity visible",
+            "people wearing normal street clothes standing or bending",
+        ),
     ),
     Category(
         "suggestive",
@@ -88,18 +93,26 @@ DEFAULT_CATEGORIES: tuple[Category, ...] = (
         threshold=0.6,
         parent="suggestive",
         description="Revealing clothing or sexually suggestive poses without explicit nudity.",
+        negatives=(
+            "people dancing at a party or concert",
+            "a person bending down to enter a vehicle while wearing clothes",
+        ),
     ),
     Category(
         "violence",
         (
-            "a photo of people fighting violently",
-            "a person being beaten or attacked",
-            "a violent assault",
+            "a street brawl with people punching and kicking",
+            "a brutal fistfight with blood or visible injuries",
+            "a person being beaten on the ground by attackers",
         ),
         threshold=0.5,
         parent="violence",
         description="Physical violence between people.",
-        negatives=("a person holding a gun at a shooting range", "a sports match"),
+        negatives=(
+            "a sports match or martial arts sparring match",
+            "a television news or reality tv show broadcast screenshot",
+            "people arguing or shoving during a reality show without injury",
+        ),
     ),
     Category(
         "gore",
@@ -138,6 +151,11 @@ DEFAULT_CATEGORIES: tuple[Category, ...] = (
         threshold=0.5,
         parent="hate",
         description="Symbols and imagery associated with hate groups.",
+        negatives=(
+            "a twitch or youtube live stream screenshot with overlays",
+            "a social media profile page screenshot",
+            "a gaming stream logo watermark",
+        ),
     ),
     Category(
         "drugs",

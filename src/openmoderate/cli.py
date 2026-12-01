@@ -99,10 +99,21 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
     mod = _build_moderator(args)
     flagged = errors = 0
+    from openmoderate.video import resolve_sample_fps
+
+    try:
+        video_fps = resolve_sample_fps(fps=args.fps, sample_interval=args.sample_interval)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     for video in videos:
         try:
             res = mod.analyze_video(
-                video, fps=args.fps, max_duration=args.max_duration, min_frames=args.min_frames
+                video,
+                fps=video_fps,
+                max_duration=args.max_duration,
+                min_frames=args.min_frames,
+                sample_strategy=args.sample_strategy,
             )
         except (ImportError, ValueError) as exc:
             errors += 1
@@ -356,7 +367,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--fail-on-violation", action="store_true", help="Exit with code 1 if anything is flagged"
     )
     p.add_argument("--batch-size", type=int, default=16)
-    p.add_argument("--fps", type=float, default=1.0, help="Video frames sampled per second")
+    p.add_argument(
+        "--fps",
+        type=float,
+        default=None,
+        help="Muestras por segundo (p. ej. 0.2 = 1 cada 5 s). Alternativa: --sample-interval",
+    )
+    p.add_argument(
+        "--sample-interval",
+        type=float,
+        default=None,
+        dest="sample_interval",
+        help="Segundos entre muestras de vídeo (tiene prioridad sobre --fps)",
+    )
+    p.add_argument(
+        "--sample-strategy",
+        default="linear",
+        choices=("linear", "tree"),
+        help="Orden de muestreo: linear (inicio→fin) o tree (centro y mitades)",
+    )
     p.add_argument("--max-duration", type=float, help="Only analyse the first N seconds of videos")
     p.add_argument(
         "--min-frames", type=int, default=1, help="Ignore video segments shorter than N frames"

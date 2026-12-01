@@ -1,0 +1,65 @@
+# Politica para videoclips musicales, baile y escenografia (menos falsos positivos).
+# API / CLI: OPENMODERATE_CONFIG=examples/policy-music-video.yaml
+#
+# El servidor con start.bat ya carga este archivo. Para video suele bastar:
+#   POST /v1/moderate/video/youtube?sample_interval=5&sample_strategy=tree&stop_on_violation=true
+#   (o fps=0.2; equivalente: 1 muestra cada 5 s)
+# (min_frames=3 es el default del endpoint cuando no lo pasas en la query.)
+
+preset: balanced
+
+disabled:
+  - tobacco
+  - alcohol
+
+# Menos falsos positivos en capturas de stream, redes y marcas (p. ej. logos rojo/negro).
+safe_prompts_extra:
+  - "a screenshot of a live stream with webcam overlay and viewer count"
+  - "a twitch or youtube live stream recording"
+  - "a facebook or instagram profile page screenshot"
+  - "a gaming stream with a colored logo watermark in the corner"
+  - "a social media website user interface in a browser"
+  - "a grand theft auto style open world video game screenshot"
+  - "a third person video game camera view on a city sidewalk"
+  - "a video game hud with a minimap and health bar"
+  - "people fully clothed wearing shirts dresses and pants with no nudity"
+  - "two adults wearing normal street clothes with private parts covered"
+  - "a chilean television broadcast with on screen logo and captions"
+  - "a reality tv show scene with two people confronting outdoors"
+
+category_negatives:
+  hate_symbols:
+    - "a twitch live stream screenshot with purple user interface"
+    - "a facebook profile page with cover photo and profile picture"
+    - "a gaming stream brand logo watermark"
+    - "an esports team logo graphic"
+  weapons:
+    - "a hands-free headset and microphone on a streamer"
+  sexual_activity:
+    - "a grand theft auto gameplay screenshot with clothed characters"
+    - "two video game avatars near a parked van on a sidewalk"
+    - "a screenshot from an open world video game with a minimap hud"
+    - "a person in a dress bending near a car door in a video game"
+    - "two people fully clothed in shirts and pants near a vehicle"
+    - "people wearing clothes with no nudity or genitals visible"
+    - "clothed couple posing together without sexual intercourse"
+  suggestive:
+    - "a video game character in street clothes on a sunny sidewalk"
+    - "people posing near a vehicle in a video game world"
+  violence:
+    - "a twitch live stream screenshot with hashtags and viewer count overlay"
+    - "a television broadcast frame with tv channel watermark and subtitles"
+    - "a reality dating show segment with two people arguing outdoors"
+    - "people grabbing arms during a dramatic reality tv confrontation without blood"
+    - "a news reporter filming people standing near a fence"
+
+thresholds:
+  nudity: 0.70
+  sexual_activity: 0.93
+  suggestive: 0.80
+  violence: 0.72
+  gore: 0.60
+  self_harm: 0.65
+  drugs: 0.65
+  weapons: 0.55
+  hate_symbols: 0.85

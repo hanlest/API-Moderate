@@ -57,6 +57,29 @@ class ClipEngine:
             self._preprocess = preprocess
             self._model = model
 
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None
+
+    def unload(self) -> None:
+        """Libera pesos del modelo y VRAM/RAM asociada."""
+        with self._lock:
+            if self._model is None:
+                return
+            self._model = None
+            self._preprocess = None
+            self._tokenizer = None
+        import gc
+
+        import torch
+
+        gc.collect()
+        if self.device == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        elif self.device == "mps" and getattr(torch.backends, "mps", None):
+            if torch.backends.mps.is_available() and hasattr(torch.mps, "empty_cache"):
+                torch.mps.empty_cache()
+
     def encode_images(self, images: list[Image.Image]) -> np.ndarray:
         import torch
 

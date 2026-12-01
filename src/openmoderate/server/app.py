@@ -6,9 +6,11 @@ Endpoints:
 
 * ``GET  /health``               liveness and readiness
 * ``GET  /v1/categories``        labels, parents and thresholds
-* ``POST /v1/moderate``          multipart upload, field ``file``
+* ``POST /v1/moderate``          multipart upload, field ``file`` (alias: ``/v1/moderate/image``)
+* ``POST /v1/moderate/image/local``  JSON ``{"path": "C:\\\\photos\\\\a.jpg"}`` (same machine)
 * ``POST /v1/moderate/batch``    multipart upload, field ``files`` (repeatable)
 * ``POST /v1/moderate/json``     JSON ``{"image_base64": ...}`` or ``{"url": ...}``
+* ``POST /v1/moderate/video/youtube``  query ``url=`` (enlace YouTube)
 
 Configuration comes from environment variables (see `ServerSettings`).
 """
@@ -17,12 +19,16 @@ from __future__ import annotations
 
 import base64
 import binascii
+import enum
 import hmac
 import os
+import shutil
 import tempfile
 import threading
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Annotated, Optional
 
 from openmoderate import __version__
@@ -38,6 +44,7 @@ except ImportError as exc:  # pragma: no cover - exercised only without the extr
         "The openmoderate server needs extra dependencies: pip install 'openmoderate[server]'"
     ) from exc
 
+from openmoderate.explain_es import category_reason_es
 from openmoderate.server.fetch import UnsafeURLError, fetch_image_bytes
 
 
@@ -46,19 +53,38 @@ def _env_bool(name: str, default: bool) -> bool:
     return default if value is None else value.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_number(name: str, default, cast):
+    """Parse numeric env vars (strips accidental ``# comments`` from .bat files)."""
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    token = str(raw).split("#", 1)[0].strip().split()[0]
+    return cast(token)
+
+
 @dataclass
 class ServerSettings:
     #: Require this key in the ``X-API-Key`` header. Unset = no auth (bind to localhost!).
     api_key: str | None = field(default_factory=lambda: os.getenv("OPENMODERATE_API_KEY") or None)
     #: Allow ``{"url": ...}`` requests. Off by default because of SSRF risk.
     allow_urls: bool = field(default_factory=lambda: _env_bool("OPENMODERATE_ALLOW_URLS", False))
+    #: Allow ``POST /v1/moderate/video/youtube`` (only youtube.com / youtu.be links).
+    allow_youtube: bool = field(
+        default_factory=lambda: _env_bool("OPENMODERATE_ALLOW_YOUTUBE", True)
+    )
+    #: Allow ``POST /v1/moderate/image/local`` to read paths on the server host (dev only).
+    allow_local_paths: bool = field(
+        default_factory=lambda: _env_bool("OPENMODERATE_ALLOW_LOCAL_PATHS", False)
+    )
     max_batch: int = field(default_factory=lambda: int(os.getenv("OPENMODERATE_MAX_BATCH", "16")))
     max_bytes: int = MAX_BYTES
     max_video_bytes: int = field(
-        default_factory=lambda: int(os.getenv("OPENMODERATE_MAX_VIDEO_BYTES", 200 * 1024 * 1024))
+        default_factory=lambda: _env_number(
+            "OPENMODERATE_MAX_VIDEO_BYTES", 200 * 1024 * 1024, int
+        )
     )
     max_video_seconds: float = field(
-        default_factory=lambda: float(os.getenv("OPENMODERATE_MAX_VIDEO_SECONDS", "600"))
+        default_factory=lambda: _env_number("OPENMODERATE_MAX_VIDEO_SECONDS", 600.0, float)
     )
     config_path: str | None = field(default_factory=lambda: os.getenv("OPENMODERATE_CONFIG"))
     head_path: str | None = field(default_factory=lambda: os.getenv("OPENMODERATE_HEAD"))
@@ -66,7 +92,11 @@ class ServerSettings:
     #: and by policy files without their own ``preset:`` key.
     preset: str | None = field(default_factory=lambda: os.getenv("OPENMODERATE_PRESET"))
     #: Load the model at startup instead of on the first request.
-    preload: bool = field(default_factory=lambda: _env_bool("OPENMODERATE_PRELOAD", True))
+    preload: bool = field(default_factory=lambda: _env_bool("OPENMODERATE_PRELOAD", False))
+    #: Seconds without moderation requests before unloading the model (0 = never).
+    idle_unload_seconds: float = field(
+        default_factory=lambda: _env_number("OPENMODERATE_IDLE_UNLOAD_SECONDS", 60.0, float)
+    )
     device: str = field(default_factory=lambda: os.getenv("OPENMODERATE_DEVICE", "auto"))
 
 
@@ -74,6 +104,15 @@ class JsonImageRequest(BaseModel):
     # Optional[...] rather than ``str | None``: pydantic evaluates these at runtime (3.9).
     image_base64: Optional[str] = None  # noqa: UP045
     url: Optional[str] = None  # noqa: UP045
+
+
+class VideoSampleStrategy(str, enum.Enum):
+    linear = "linear"
+    tree = "tree"
+
+
+class LocalImageRequest(BaseModel):
+    path: str
 
 
 def create_app(
@@ -84,6 +123,33 @@ def create_app(
     # Torch already parallelises one forward pass across cores; serialising requests avoids
     # thread oversubscription and keeps memory flat.
     lock = threading.Lock()
+    last_model_use = 0.0
+    idle_stop = threading.Event()
+
+    def touch_model_use() -> None:
+        nonlocal last_model_use
+        last_model_use = time.monotonic()
+
+    def try_unload_idle() -> None:
+        if settings.idle_unload_seconds <= 0:
+            return
+        idle_for = time.monotonic() - last_model_use
+        if idle_for < settings.idle_unload_seconds:
+            return
+        with lock:
+            idle_for = time.monotonic() - last_model_use
+            if idle_for < settings.idle_unload_seconds:
+                return
+            mod = state.get("mod")
+            if mod is None or not mod.is_model_loaded():
+                return
+            mod.unload_model()
+            import logging
+
+            logging.getLogger("openmoderate").info(
+                "Modelo descargado tras %.0fs sin uso (VRAM/RAM liberada)",
+                settings.idle_unload_seconds,
+            )
 
     def get_moderator() -> Moderator:
         if "mod" not in state:
@@ -96,10 +162,33 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        import logging
+
+        from openmoderate.log_progress import progress_enabled
+
+        if progress_enabled() and not logging.getLogger("openmoderate").handlers:
+            logging.basicConfig(
+                level=logging.INFO,
+                format="%(levelname)s:     [openmoderate] %(message)s",
+            )
+        poll = 0.5
+        if settings.idle_unload_seconds > 0:
+            poll = min(5.0, max(0.5, settings.idle_unload_seconds / 3))
+
+            def _idle_watcher() -> None:
+                while not idle_stop.wait(poll):
+                    try_unload_idle()
+
+            threading.Thread(
+                target=_idle_watcher, daemon=True, name="openmoderate-idle-unload"
+            ).start()
         if settings.preload:
             mod = get_moderator()
-            mod._text_embeddings()  # loads the model and embeds the prompts once
+            with lock:
+                mod._text_embeddings()  # loads the model and embeds the prompts once
+                touch_model_use()
         yield
+        idle_stop.set()
 
     app = FastAPI(
         title="openmoderate",
@@ -118,7 +207,9 @@ def create_app(
     def analyze(images: list[bytes], names: list[str | None]) -> list[dict]:
         mod = get_moderator()
         with lock:
+            touch_model_use()
             results = mod.analyze_batch(images)
+            touch_model_use()
         out = []
         for res, name in zip(results, names):
             res.source = name
@@ -135,27 +226,137 @@ def create_app(
             raise HTTPException(422, f"{upload.filename or 'file'} is empty")
         return data
 
+    def resolve_video_sample_fps(
+        fps: float,
+        sample_interval: float | None,
+    ) -> float:
+        from openmoderate.video import resolve_sample_fps
+
+        try:
+            return resolve_sample_fps(fps=fps, sample_interval=sample_interval)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    def resolve_video_sample_strategy(sample_strategy: str) -> str:
+        from openmoderate.video import normalize_sample_strategy
+
+        try:
+            return normalize_sample_strategy(sample_strategy)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    def moderate_video_at_path(
+        path: str,
+        source: str | None,
+        *,
+        fps: float,
+        min_frames: int,
+        stop_on_violation: bool,
+        segment_thumbnails: bool,
+        thumbnail_max_px: int,
+        sample_interval: float | None = None,
+        sample_strategy: str = "linear",
+    ) -> dict:
+        from openmoderate.video import VideoLoadError
+
+        effective_fps = resolve_video_sample_fps(fps, sample_interval)
+        strategy = resolve_video_sample_strategy(sample_strategy)
+        mod = get_moderator()
+        try:
+            with lock:
+                touch_model_use()
+                result = mod.analyze_video(
+                    path,
+                    fps=effective_fps,
+                    min_frames=min_frames,
+                    stop_on_violation=stop_on_violation,
+                    max_duration=settings.max_video_seconds,
+                    segment_thumbnails=segment_thumbnails,
+                    thumbnail_max_px=thumbnail_max_px,
+                    sample_strategy=strategy,
+                )
+                touch_model_use()
+        except ImportError as exc:
+            raise HTTPException(
+                501, 'Video support is not installed: pip install "openmoderate[video]"'
+            ) from exc
+        except VideoLoadError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if result.truncated:
+            raise HTTPException(
+                413, f"Video is longer than {settings.max_video_seconds:g} seconds"
+            )
+        result.source = source
+        return result.to_dict()
+
     @app.exception_handler(ImageLoadError)
     async def _bad_image(request: Request, exc: ImageLoadError):
         return JSONResponse(status_code=422, content={"detail": str(exc)})
 
     @app.get("/health")
     def health() -> dict:
-        return {"status": "ok", "version": __version__, "model_loaded": "mod" in state}
+        mod = state.get("mod")
+        loaded = mod.is_model_loaded() if mod is not None else False
+        return {
+            "status": "ok",
+            "version": __version__,
+            "model_loaded": loaded,
+            "idle_unload_seconds": settings.idle_unload_seconds,
+        }
 
     @app.get("/v1/categories", dependencies=[Depends(require_key)])
     def categories() -> dict:
         mod = get_moderator()
         return {
             "categories": [
-                {"name": s.name, "parent": s.parent, "threshold": s.threshold}
+                {
+                    "name": s.name,
+                    "parent": s.parent,
+                    "threshold": s.threshold,
+                    "description_es": category_reason_es(s.name),
+                }
                 for s in mod.label_specs
             ]
         }
 
+    def moderate_uploaded_image(file: UploadFile) -> dict:
+        return analyze([read_upload(file)], [file.filename])[0]
+
+    def moderate_image_path(path: str) -> dict:
+        if not settings.allow_local_paths:
+            raise HTTPException(
+                403,
+                "Local paths are disabled on this server (OPENMODERATE_ALLOW_LOCAL_PATHS)",
+            )
+        resolved = Path(path).expanduser().resolve()
+        if not resolved.is_file():
+            raise HTTPException(404, f"No such file: {path}")
+        if resolved.stat().st_size > settings.max_bytes:
+            raise HTTPException(413, f"Image exceeds {settings.max_bytes} bytes")
+        mod = get_moderator()
+        try:
+            with lock:
+                touch_model_use()
+                result = mod.analyze(resolved)
+                touch_model_use()
+        except ImageLoadError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        result.source = str(resolved)
+        return result.to_dict()
+
     @app.post("/v1/moderate", dependencies=[Depends(require_key)])
     def moderate(file: Annotated[UploadFile, File()]) -> dict:
-        return analyze([read_upload(file)], [file.filename])[0]
+        return moderate_uploaded_image(file)
+
+    @app.post("/v1/moderate/image", dependencies=[Depends(require_key)])
+    def moderate_image(file: Annotated[UploadFile, File()]) -> dict:
+        """Moderate one image uploaded from your computer (multipart field ``file``)."""
+        return moderate_uploaded_image(file)
+
+    @app.post("/v1/moderate/image/local", dependencies=[Depends(require_key)])
+    def moderate_image_local(body: LocalImageRequest) -> dict:
+        """Moderate an image already on disk on the same machine as the server."""
+        return moderate_image_path(body.path)
 
     @app.post("/v1/moderate/batch", dependencies=[Depends(require_key)])
     def moderate_batch(files: Annotated[list[UploadFile], File()]) -> dict:
@@ -200,17 +401,37 @@ def create_app(
     @app.post("/v1/moderate/video", dependencies=[Depends(require_key)])
     def moderate_video(
         file: Annotated[UploadFile, File()],
-        fps: Annotated[float, Query(gt=0, le=5)] = 1.0,
-        min_frames: Annotated[int, Query(ge=1, le=100)] = 1,
+        fps: Annotated[
+            float,
+            Query(
+                ge=0.00834,
+                le=5,
+                description="Muestras por segundo (p. ej. 0.2 = 1 frame cada 5 s). Ignorado si pasas sample_interval.",
+            ),
+        ] = 1.0,
+        sample_interval: Annotated[
+            float | None,
+            Query(
+                ge=0.2,
+                le=120,
+                description="Segundos entre muestras (p. ej. 5 = revisar cada 5 s). Tiene prioridad sobre fps.",
+            ),
+        ] = None,
+        min_frames: Annotated[int, Query(ge=1, le=100)] = 3,
         stop_on_violation: bool = False,
+        sample_strategy: Annotated[
+            VideoSampleStrategy,
+            Query(description="Orden de muestreo del vídeo."),
+        ] = VideoSampleStrategy.linear,
+        segment_thumbnails: bool = True,
+        thumbnail_max_px: Annotated[int, Query(ge=64, le=720)] = 320,
     ) -> dict:
-        """Moderate a video by sampling ``fps`` frames per second.
+        """Moderate a video by sampling frames over time.
 
-        Returns timestamped ``segments`` per violated label. Videos longer than the
-        server's limit are rejected with 413 rather than partially checked.
+        Use ``sample_interval`` (seconds between checks) or ``fps`` (samples per second).
+        ``sample_strategy=tree`` revisa primero el centro del vídeo (útil con
+        ``stop_on_violation=true``). Returns timestamped ``segments`` per violated label.
         """
-        from openmoderate.video import VideoLoadError
-
         suffix = os.path.splitext(file.filename or "")[1] or ".mp4"
         fd, path = tempfile.mkstemp(suffix=suffix, prefix="openmoderate-")
         try:
@@ -224,31 +445,84 @@ def create_app(
                     out.write(chunk)
             if written == 0:
                 raise HTTPException(422, "Video is empty")
-            mod = get_moderator()
-            try:
-                with lock:
-                    result = mod.analyze_video(
-                        path,
-                        fps=fps,
-                        min_frames=min_frames,
-                        stop_on_violation=stop_on_violation,
-                        max_duration=settings.max_video_seconds,
-                    )
-            except ImportError as exc:
-                raise HTTPException(
-                    501, 'Video support is not installed: pip install "openmoderate[video]"'
-                ) from exc
-            except VideoLoadError as exc:
-                raise HTTPException(422, str(exc)) from exc
-            if result.truncated:
-                raise HTTPException(
-                    413, f"Video is longer than {settings.max_video_seconds:g} seconds"
-                )
-            result.source = file.filename
-            return result.to_dict()
+            return moderate_video_at_path(
+                path,
+                file.filename,
+                fps=fps,
+                sample_interval=sample_interval,
+                min_frames=min_frames,
+                stop_on_violation=stop_on_violation,
+                sample_strategy=sample_strategy.value,
+                segment_thumbnails=segment_thumbnails,
+                thumbnail_max_px=thumbnail_max_px,
+            )
         finally:
             if os.path.exists(path):
                 os.unlink(path)
+
+    @app.post("/v1/moderate/video/youtube", dependencies=[Depends(require_key)])
+    def moderate_youtube_video(
+        url: Annotated[
+            str,
+            Query(description="URL del vídeo (youtube.com o youtu.be)."),
+        ],
+        fps: Annotated[
+            float,
+            Query(
+                ge=0.00834,
+                le=5,
+                description="Muestras por segundo. Ignorado si pasas sample_interval.",
+            ),
+        ] = 1.0,
+        sample_interval: Annotated[
+            float | None,
+            Query(
+                ge=0.2,
+                le=120,
+                description="Segundos entre muestras (tiene prioridad sobre fps).",
+            ),
+        ] = None,
+        min_frames: Annotated[int, Query(ge=1, le=100)] = 3,
+        stop_on_violation: bool = False,
+        sample_strategy: Annotated[
+            VideoSampleStrategy,
+            Query(description="Orden de muestreo del vídeo."),
+        ] = VideoSampleStrategy.linear,
+        segment_thumbnails: bool = True,
+        thumbnail_max_px: Annotated[int, Query(ge=64, le=720)] = 320,
+    ) -> dict:
+        """Download a YouTube video, then moderate it like ``POST /v1/moderate/video``."""
+        if not settings.allow_youtube:
+            raise HTTPException(
+                403,
+                "YouTube downloads are disabled on this server (OPENMODERATE_ALLOW_YOUTUBE)",
+            )
+        from openmoderate.server.youtube import YouTubeURLError, download_youtube_video
+
+        try:
+            path, source, tmpdir = download_youtube_video(
+                url, max_bytes=settings.max_video_bytes
+            )
+        except ImportError as exc:
+            raise HTTPException(
+                501, 'YouTube support is not installed: pip install "openmoderate[youtube]"'
+            ) from exc
+        except YouTubeURLError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        try:
+            return moderate_video_at_path(
+                path,
+                source,
+                fps=fps,
+                sample_interval=sample_interval,
+                min_frames=min_frames,
+                stop_on_violation=stop_on_violation,
+                sample_strategy=sample_strategy.value,
+                segment_thumbnails=segment_thumbnails,
+                thumbnail_max_px=thumbnail_max_px,
+            )
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
     return app
 

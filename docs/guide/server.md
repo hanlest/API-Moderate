@@ -26,9 +26,12 @@ Interactive API docs are served at `http://localhost:8000/docs`.
 | `GET /health` | – | `{"status": "ok", "model_loaded": true}` (no API key needed) |
 | `GET /v1/categories` | – | labels, parents and thresholds |
 | `POST /v1/moderate` | multipart field `file` | one result |
+| `POST /v1/moderate/image` | same as `/v1/moderate` | one result |
+| `POST /v1/moderate/image/local` | JSON `{"path": "D:\\img.jpg"}`; needs `OPENMODERATE_ALLOW_LOCAL_PATHS=true` | one result |
 | `POST /v1/moderate/batch` | multipart field `files` (repeat it) | `{"results": [...]}`; unreadable files get an `error` entry |
 | `POST /v1/moderate/json` | `{"image_base64": "..."}` or `{"url": "..."}` | one result |
 | `POST /v1/moderate/video` | multipart field `file`; query `fps`, `min_frames`, `stop_on_violation` | timestamped `segments` |
+| `POST /v1/moderate/video/youtube` | JSON `{"url": "https://www.youtube.com/watch?v=..."}`; same query params; needs `pip install "openmoderate[youtube]"` | same as video upload |
 
 ```bash
 curl -H "X-API-Key: change-me" -F file=@upload.jpg http://localhost:8000/v1/moderate
@@ -59,12 +62,17 @@ Server settings (environment variables):
 |---|---|---|
 | `OPENMODERATE_API_KEY` | unset | Require this value in the `X-API-Key` header. **Set it whenever the port is reachable by others.** |
 | `OPENMODERATE_ALLOW_URLS` | `false` | Allow `{"url": ...}` requests (see the security note below) |
+| `OPENMODERATE_ALLOW_YOUTUBE` | `true` | Allow `POST /v1/moderate/video/youtube` (YouTube URLs only) |
+| `OPENMODERATE_ALLOW_LOCAL_PATHS` | `false` | Allow `POST /v1/moderate/image/local` (paths on the server host) |
+| `OPENMODERATE_YTDLP_COOKIES_FROM_BROWSER` | unset | e.g. `chrome` / `edge` for age-restricted videos (see yt-dlp FAQ) |
+| `OPENMODERATE_YTDLP_COOKIES_FILE` | unset | Path to a Netscape cookies.txt export from your browser |
 | `OPENMODERATE_PRESET` | `fast` | Model preset: `fast`, `balanced` or `accurate` (also `--preset`) |
 | `OPENMODERATE_CONFIG` / `OPENMODERATE_HEAD` | unset | Policy YAML and trained head to load (also `--config` / `--head`) |
 | `OPENMODERATE_MAX_BATCH` | `16` | Max files per batch request |
 | `OPENMODERATE_MAX_BYTES` | 25 MB | Max size per image |
 | `OPENMODERATE_MAX_VIDEO_BYTES` / `OPENMODERATE_MAX_VIDEO_SECONDS` | 200 MB / 600 s | Video upload limits |
-| `OPENMODERATE_PRELOAD` | `true` | Load the model at startup rather than on the first request |
+| `OPENMODERATE_PRELOAD` | `false` | Load the model at startup rather than on the first request |
+| `OPENMODERATE_IDLE_UNLOAD_SECONDS` | `60` | After this many seconds without a moderation request, unload CLIP from RAM/VRAM (`0` = keep loaded) |
 
 **URL fetching is off by default.** A server that downloads any URL it is given can be tricked into reaching internal services (cloud metadata endpoints, admin panels). When you enable it, openmoderate only allows http(s), refuses private, loopback and link-local addresses, and re-checks every redirect. If untrusted callers can use the API, also route outbound traffic through an egress proxy.
 

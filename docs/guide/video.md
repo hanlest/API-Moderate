@@ -26,6 +26,8 @@ openmoderate samples frames (1 per second by default), scores them in batches an
 | `stop_on_violation` | `False` | Stop at the first violation: fast rejection for upload flows. |
 | `max_duration` | none | Only analyse the first N seconds; `result.truncated` tells you if it stopped early. |
 | `keep_frame_scores` | `False` | Include every sampled frame's scores in the result. |
+| `segment_thumbnails` | `True` | JPEG preview per segment at peak confidence (`thumbnail_base64` in JSON). |
+| `thumbnail_max_px` | `320` | Longest edge for segment thumbnails. |
 
 The same options exist on the CLI (`--fps`, `--min-frames`, `--max-duration`) and on the REST endpoint `POST /v1/moderate/video` (multipart field `file`; query parameters `fps`, `min_frames`, `stop_on_violation`).
 

@@ -11,6 +11,8 @@ import numpy as np
 from openmoderate.config import ModerationConfig
 from openmoderate.engine.base import Engine
 from openmoderate.io import ImageInput, describe_source, load_image, trim_borders
+from openmoderate.matching import PromptMatch, build_prompt_match
+from openmoderate.ocr import extract_visible_text
 from openmoderate.result import Label, ModerationResult
 from openmoderate.training.head import LinearHead
 
@@ -25,6 +27,7 @@ class _TextIndex(NamedTuple):
     positives: list[np.ndarray]
     negatives: list[np.ndarray]
     safe: np.ndarray
+    texts: tuple[str, ...]
 
 
 class LabelSpec(NamedTuple):
@@ -141,6 +144,18 @@ class Moderator:
         self.engine = engine
         self._text_cache: _TextIndex | None = None
 
+    def is_model_loaded(self) -> bool:
+        if self._text_cache is not None:
+            return True
+        return getattr(self.engine, "is_loaded", False)
+
+    def unload_model(self) -> None:
+        """Descarga CLIP y embeddings de texto en caché (libera RAM/VRAM)."""
+        self._text_cache = None
+        unload = getattr(self.engine, "unload", None)
+        if callable(unload):
+            unload()
+
     @property
     def category_names(self) -> list[str]:
         return [spec.name for spec in self._specs]
@@ -168,9 +183,28 @@ class Moderator:
             negatives = [add(c.negatives) for c in self.config.categories]
             safe_idx = add(self.config.safe_prompts)
             self._text_cache = _TextIndex(
-                self.engine.encode_texts(texts), positives, negatives, safe_idx
+                self.engine.encode_texts(texts),
+                positives,
+                negatives,
+                safe_idx,
+                tuple(texts),
             )
         return self._text_cache
+
+    def prompt_matches_for_embedding(self, image_embedding: np.ndarray) -> dict[str, PromptMatch]:
+        """For one image embedding, best-matching CLIP prompt per zero-shot category."""
+        index = self._text_embeddings()
+        logits = self.config.logit_scale * image_embedding @ index.embeddings.T
+        matches: dict[str, PromptMatch] = {}
+        for j, category in enumerate(self.config.categories):
+            matches[category.name] = build_prompt_match(
+                logits,
+                index.texts,
+                index.positives[j],
+                index.negatives[j],
+                index.safe,
+            )
+        return matches
 
     def score_embeddings(self, image_embeddings: np.ndarray) -> np.ndarray:
         """Zero-shot category scores in ``[0, 1)``, shape ``(n_images, n_categories)``.
@@ -217,11 +251,31 @@ class Moderator:
             images = [trim_borders(im) for im in images]
         return self.score_all(self.engine.encode_images(images))
 
-    def _build_result(self, scores: np.ndarray, source: str | None) -> ModerationResult:
-        labels = [
-            Label(spec.name, round(float(s), 4), parent=spec.parent, threshold=spec.threshold)
-            for spec, s in zip(self._specs, scores)
-        ]
+    def _build_result(
+        self,
+        scores: np.ndarray,
+        source: str | None,
+        *,
+        prompt_matches: dict[str, PromptMatch] | None = None,
+        visible_text: str | None = None,
+    ) -> ModerationResult:
+        labels: list[Label] = []
+        for spec, s in zip(self._specs, scores):
+            match = prompt_matches.get(spec.name) if prompt_matches else None
+            labels.append(
+                Label(
+                    spec.name,
+                    round(float(s), 4),
+                    parent=spec.parent,
+                    threshold=spec.threshold,
+                    matched_prompt_en=match.matched_prompt_en if match else None,
+                    matched_prompt_es=match.matched_prompt_es if match else None,
+                    contrast_prompt_en=match.contrast_prompt_en if match else None,
+                    contrast_prompt_es=match.contrast_prompt_es if match else None,
+                    contrast_kind=match.contrast_kind if match else None,
+                    visible_text=visible_text,
+                )
+            )
         labels.sort(key=lambda label: label.confidence, reverse=True)
         return ModerationResult(labels=labels, source=source)
 
@@ -234,8 +288,20 @@ class Moderator:
         pil_images = [load_image(s) for s in sources]
         if not pil_images:
             return []
-        scores = self.score_images(pil_images)
-        return [self._build_result(row, describe_source(s)) for row, s in zip(scores, sources)]
+        if self.config.trim_borders:
+            pil_images = [trim_borders(im) for im in pil_images]
+        embeddings = self.engine.encode_images(pil_images)
+        scores = self.score_all(embeddings)
+        texts = [extract_visible_text(im) for im in pil_images]
+        return [
+            self._build_result(
+                row,
+                describe_source(s),
+                prompt_matches=self.prompt_matches_for_embedding(embeddings[i]),
+                visible_text=texts[i],
+            )
+            for i, (row, s) in enumerate(zip(scores, sources))
+        ]
 
     def is_safe(self, image: ImageInput) -> bool:
         return self.analyze(image).is_safe
@@ -251,6 +317,9 @@ class Moderator:
         stop_on_violation: bool = False,
         batch_size: int = 16,
         keep_frame_scores: bool = False,
+        segment_thumbnails: bool = True,
+        thumbnail_max_px: int = 320,
+        sample_strategy: str = "linear",
     ) -> VideoModerationResult:
         """Moderate a video by sampling frames (needs ``pip install "openmoderate[video]"``).
 
@@ -262,13 +331,16 @@ class Moderator:
             min_frames: Ignore segments shorter than this many flagged frames, to suppress
                 one-frame false positives.
             stop_on_violation: Stop at the first violating segment, for fast rejection.
+            sample_strategy: ``linear`` (inicio→fin) or ``tree`` (centro y luego mitades).
             keep_frame_scores: Include every sampled frame's scores in the result.
+            segment_thumbnails: Attach a JPEG thumbnail (base64) per segment at peak confidence.
+            thumbnail_max_px: Longest edge for segment thumbnails.
 
         Returns:
             A `openmoderate.video.VideoModerationResult` with timestamped
             ``segments`` per violated label.
         """
-        from openmoderate.video import analyze_video
+        from openmoderate.video import analyze_video, normalize_sample_strategy
 
         return analyze_video(
             self,
@@ -280,4 +352,7 @@ class Moderator:
             stop_on_violation=stop_on_violation,
             batch_size=batch_size,
             keep_frame_scores=keep_frame_scores,
+            segment_thumbnails=segment_thumbnails,
+            thumbnail_max_px=thumbnail_max_px,
+            sample_strategy=normalize_sample_strategy(sample_strategy),
         )

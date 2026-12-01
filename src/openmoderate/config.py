@@ -106,9 +106,12 @@ class ModerationConfig:
         """Build a config from a dict (e.g. parsed YAML).
 
         Supported keys: ``preset`` ("fast", "balanced" or "accurate"), ``model``,
-        ``pretrained``, ``cache_dir``, ``safe_prompts``, ``thresholds`` (name -> float),
-        ``enabled``/``disabled`` (lists of names) and ``custom_categories`` (list of
-        ``{name, prompts, threshold, parent}``). ``model``/``pretrained`` override the preset.
+        ``pretrained``, ``cache_dir``, ``safe_prompts`` (replaces defaults),
+        ``safe_prompts_extra`` (appended to current safe pool), ``category_negatives``
+        (``{category: [prompt, ...]}`` extra contrast prompts per built-in category),
+        ``thresholds`` (name -> float), ``enabled``/``disabled`` (lists of names) and
+        ``custom_categories`` (list of ``{name, prompts, threshold, parent}``).
+        ``model``/``pretrained`` override the preset.
         """
         cfg = cls.from_preset(data["preset"]) if "preset" in data else cls.default()
         if "model" in data:
@@ -121,6 +124,17 @@ class ModerationConfig:
             cfg.trim_borders = bool(data["trim_borders"])
         if "safe_prompts" in data:
             cfg.safe_prompts = tuple(data["safe_prompts"])
+        if "safe_prompts_extra" in data:
+            cfg = replace(cfg, safe_prompts=cfg.safe_prompts + tuple(data["safe_prompts_extra"]))
+        if "category_negatives" in data:
+            extras = data["category_negatives"]
+            merged: list[Category] = []
+            for c in cfg.categories:
+                add = extras.get(c.name) if isinstance(extras, Mapping) else None
+                if add:
+                    c = replace(c, negatives=c.negatives + tuple(add))
+                merged.append(c)
+            cfg = replace(cfg, categories=tuple(merged))
         if "custom_categories" in data:
             custom = tuple(
                 Category(

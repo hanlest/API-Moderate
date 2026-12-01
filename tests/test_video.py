@@ -29,7 +29,16 @@ def test_timestamped_segment(mod, tmp_path):
     assert (seg.start, seg.end) == (pytest.approx(2.0, abs=0.15), pytest.approx(4.0, abs=0.15))
     assert seg.frames == 2
     assert [v.name for v in res.violations] == ["weapons"]
-    assert res.to_dict()["segments"][0]["name"] == "weapons"
+    seg_dict = res.to_dict()["segments"][0]
+    assert seg_dict["name"] == "weapons"
+    assert "thumbnail_base64" in seg_dict and seg_dict["thumbnail_mime"] == "image/jpeg"
+    assert "peak_time" in seg_dict
+
+
+def test_segment_thumbnails_can_be_disabled(mod, tmp_path):
+    video = make_video(tmp_path / "v.mp4", [(GREEN, 1), (RED, 2), (GREEN, 1)])
+    seg = mod.analyze_video(video, segment_thumbnails=False).to_dict()["segments"][0]
+    assert "thumbnail_base64" not in seg
 
 
 def test_safe_video_and_sampling_rate(mod, tmp_path):
@@ -104,6 +113,42 @@ def test_build_segments_nothing_flagged():
 def test_is_video_path_is_case_insensitive():
     assert is_video_path("clip.MP4") and is_video_path("a/b/clip.webm")
     assert not is_video_path("photo.jpg") and not is_video_path("noextension")
+
+
+def test_tree_sample_times_order():
+    from openmoderate.video import linear_sample_times, tree_sample_times
+
+    grid = linear_sample_times(10.0, 1.0)
+    ordered = tree_sample_times(10.0, 1.0)
+    assert sorted(ordered) == sorted(grid)
+    assert len(ordered) == len(grid)
+    mid = len(grid) // 2
+    assert ordered[0] == grid[mid]
+
+
+def test_tree_matches_linear_frame_count(mod, tmp_path):
+    video = make_video(tmp_path / "v.mp4", [(GREEN, 5)])
+    linear = mod.analyze_video(video, fps=1)
+    tree = mod.analyze_video(video, fps=1, sample_strategy="tree")
+    assert linear.frames_analyzed == tree.frames_analyzed
+    assert tree.to_dict()["sample_strategy"] == "tree"
+
+
+def test_tree_stops_on_violation(mod, tmp_path):
+    video = make_video(tmp_path / "v.mp4", [(GREEN, 10), (RED, 2), (GREEN, 10)])
+    res = mod.analyze_video(video, stop_on_violation=True, sample_strategy="tree", fps=1)
+    assert not res.is_safe and res.stopped_early
+    full = mod.analyze_video(video, fps=1, sample_strategy="tree")
+    assert res.frames_analyzed < full.frames_analyzed
+
+
+def test_resolve_sample_fps_interval():
+    from openmoderate.video import resolve_sample_fps
+
+    assert resolve_sample_fps(sample_interval=5) == 0.2
+    assert resolve_sample_fps(fps=0.5) == 0.5
+    assert resolve_sample_fps() == 1.0
+    assert resolve_sample_fps(sample_interval=5, fps=1.0) == 0.2
 
 
 def test_non_positive_fps_is_rejected(mod, tmp_path):
