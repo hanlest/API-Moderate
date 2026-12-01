@@ -239,6 +239,26 @@ def create_app(
             raise HTTPException(422, f"{upload.filename or 'file'} is empty")
         return data
 
+    def save_uploaded_video(upload: UploadFile) -> str:
+        """Stream multipart upload to a temp file (``max_video_bytes``, not image ``max_bytes``)."""
+        suffix = os.path.splitext(upload.filename or "")[1] or ".mp4"
+        fd, path = tempfile.mkstemp(suffix=suffix, prefix="openmoderate-")
+        written = 0
+        try:
+            with os.fdopen(fd, "wb") as out:
+                while chunk := upload.file.read(1024 * 1024):
+                    written += len(chunk)
+                    if written > settings.max_video_bytes:
+                        raise HTTPException(413, f"Video exceeds {settings.max_video_bytes} bytes")
+                    out.write(chunk)
+            if written == 0:
+                raise HTTPException(422, "Video is empty")
+            return path
+        except HTTPException:
+            if os.path.exists(path):
+                os.unlink(path)
+            raise
+
     def resolve_video_sample_fps(
         fps: float,
         sample_interval: float | None,
@@ -504,19 +524,8 @@ def create_app(
         ``sample_strategy=tree`` revisa primero el centro del vídeo (útil con
         ``stop_on_violation=true``). Returns timestamped ``segments`` per violated label.
         """
-        suffix = os.path.splitext(file.filename or "")[1] or ".mp4"
-        fd, path = tempfile.mkstemp(suffix=suffix, prefix="openmoderate-")
+        path = save_uploaded_video(file)
         try:
-            # Stream to disk with a byte cap instead of reading the whole video into memory.
-            written = 0
-            with os.fdopen(fd, "wb") as out:
-                while chunk := file.file.read(1024 * 1024):
-                    written += len(chunk)
-                    if written > settings.max_video_bytes:
-                        raise HTTPException(413, f"Video exceeds {settings.max_video_bytes} bytes")
-                    out.write(chunk)
-            if written == 0:
-                raise HTTPException(422, "Video is empty")
             return moderate_video_at_path(
                 path,
                 file.filename,
@@ -545,11 +554,7 @@ def create_app(
     ) -> StreamingResponse:
         """Como ``/v1/moderate/video`` con progreso por SSE hasta el JSON final en ``event: done``."""
 
-        data = read_upload(file)
-        suffix = os.path.splitext(file.filename or "")[1] or ".mp4"
-        fd, path = tempfile.mkstemp(suffix=suffix, prefix="openmoderate-")
-        with os.fdopen(fd, "wb") as out:
-            out.write(data)
+        path = save_uploaded_video(file)
 
         def work(on_progress: Callable[[float, str], None]) -> dict:
             try:
