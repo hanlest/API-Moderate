@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -320,6 +320,7 @@ class Moderator:
         segment_thumbnails: bool = True,
         thumbnail_max_px: int = 320,
         sample_strategy: str = "linear",
+        on_progress: Callable[[float, str], None] | None = None,
     ) -> VideoModerationResult:
         """Moderate a video by sampling frames (needs ``pip install "openmoderate[video]"``).
 
@@ -355,4 +356,5 @@ class Moderator:
             segment_thumbnails=segment_thumbnails,
             thumbnail_max_px=thumbnail_max_px,
             sample_strategy=normalize_sample_strategy(sample_strategy),
+            on_progress=on_progress,
         )

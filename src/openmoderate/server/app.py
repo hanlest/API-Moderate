@@ -11,21 +11,25 @@ Endpoints:
 * ``POST /v1/moderate/batch``    multipart upload, field ``files`` (repeatable)
 * ``POST /v1/moderate/json``     JSON ``{"image_base64": ...}`` or ``{"url": ...}``
 * ``POST /v1/moderate/video/youtube``  query ``url=`` (enlace YouTube)
+* ``POST /v1/moderate/image/stream`` / ``POST /v1/moderate/video/stream``  SSE con ``percent`` y resultado en ``event: done``
 
 Configuration comes from environment variables (see `ServerSettings`).
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import enum
 import hmac
 import os
+import queue
 import shutil
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,7 +41,7 @@ from openmoderate.moderator import Moderator
 
 try:
     from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import JSONResponse, StreamingResponse
     from pydantic import BaseModel
 except ImportError as exc:  # pragma: no cover - exercised only without the extra
     raise ImportError(
@@ -46,6 +50,7 @@ except ImportError as exc:  # pragma: no cover - exercised only without the extr
 
 from openmoderate.explain_es import category_reason_es
 from openmoderate.server.fetch import UnsafeURLError, fetch_image_bytes
+from openmoderate.server.sse import SSE_HEADERS, sse_data
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -204,12 +209,20 @@ def create_app(
         if not hmac.compare_digest(given.encode(), settings.api_key.encode()):
             raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key header")
 
-    def analyze(images: list[bytes], names: list[str | None]) -> list[dict]:
+    def analyze(
+        images: list[bytes],
+        names: list[str | None],
+        on_progress: Callable[[float, str], None] | None = None,
+    ) -> list[dict]:
         mod = get_moderator()
         with lock:
+            if on_progress:
+                on_progress(15, "Analizando imagen")
             touch_model_use()
             results = mod.analyze_batch(images)
             touch_model_use()
+            if on_progress:
+                on_progress(95, "Finalizando")
         out = []
         for res, name in zip(results, names):
             res.source = name
@@ -256,6 +269,7 @@ def create_app(
         thumbnail_max_px: int,
         sample_interval: float | None = None,
         sample_strategy: str = "linear",
+        on_progress: Callable[[float, str], None] | None = None,
     ) -> dict:
         from openmoderate.video import VideoLoadError
 
@@ -274,6 +288,7 @@ def create_app(
                     segment_thumbnails=segment_thumbnails,
                     thumbnail_max_px=thumbnail_max_px,
                     sample_strategy=strategy,
+                    on_progress=on_progress,
                 )
                 touch_model_use()
         except ImportError as exc:
@@ -288,6 +303,49 @@ def create_app(
             )
         result.source = source
         return result.to_dict()
+
+    def moderation_sse_response(
+        work: Callable[[Callable[[float, str], None]], dict],
+    ) -> StreamingResponse:
+        """Ejecuta moderación en un hilo y emite progreso por SSE hasta el resultado."""
+
+        progress_q: queue.Queue = queue.Queue()
+
+        def on_progress(percent: float, message: str) -> None:
+            progress_q.put(
+                {"event": "progress", "percent": round(percent, 1), "message": message}
+            )
+
+        def runner() -> None:
+            try:
+                payload = work(on_progress)
+                progress_q.put({"event": "done", "result": payload})
+            except HTTPException as exc:
+                progress_q.put(
+                    {"event": "error", "detail": exc.detail, "status": exc.status_code}
+                )
+            except Exception as exc:  # pragma: no cover
+                progress_q.put({"event": "error", "detail": str(exc), "status": 500})
+            finally:
+                progress_q.put(None)
+
+        threading.Thread(target=runner, daemon=True, name="openmoderate-sse").start()
+
+        async def event_stream():
+            yield sse_data({"event": "progress", "percent": 0, "message": "Iniciando"})
+            while True:
+                item = await asyncio.to_thread(progress_q.get)
+                if item is None:
+                    break
+                yield sse_data(item)
+                if item.get("event") in ("done", "error"):
+                    break
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream; charset=utf-8",
+            headers=SSE_HEADERS,
+        )
 
     @app.exception_handler(ImageLoadError)
     async def _bad_image(request: Request, exc: ImageLoadError):
@@ -398,6 +456,20 @@ def create_app(
             raise HTTPException(422, "image_base64 is not valid base64") from exc
         return analyze([data], [None])[0]
 
+    @app.post("/v1/moderate/image/stream", dependencies=[Depends(require_key)])
+    def moderate_image_stream(file: Annotated[UploadFile, File()]) -> StreamingResponse:
+        """Como ``/v1/moderate/image`` pero con progreso por SSE (``event``: progress|done|error)."""
+
+        data = read_upload(file)
+
+        def work(on_progress: Callable[[float, str], None]) -> dict:
+            on_progress(5, "Cargando modelo")
+            results = analyze([data], [file.filename], on_progress=on_progress)
+            on_progress(100, "Listo")
+            return results[0]
+
+        return moderation_sse_response(work)
+
     @app.post("/v1/moderate/video", dependencies=[Depends(require_key)])
     def moderate_video(
         file: Annotated[UploadFile, File()],
@@ -459,6 +531,46 @@ def create_app(
         finally:
             if os.path.exists(path):
                 os.unlink(path)
+
+    @app.post("/v1/moderate/video/stream", dependencies=[Depends(require_key)])
+    def moderate_video_stream(
+        file: Annotated[UploadFile, File()],
+        fps: Annotated[float, Query(ge=0.00834, le=5)] = 1.0,
+        sample_interval: Annotated[float | None, Query(ge=0.2, le=120)] = None,
+        min_frames: Annotated[int, Query(ge=1, le=100)] = 3,
+        stop_on_violation: bool = False,
+        sample_strategy: Annotated[VideoSampleStrategy, Query()] = VideoSampleStrategy.linear,
+        segment_thumbnails: bool = True,
+        thumbnail_max_px: Annotated[int, Query(ge=64, le=720)] = 320,
+    ) -> StreamingResponse:
+        """Como ``/v1/moderate/video`` con progreso por SSE hasta el JSON final en ``event: done``."""
+
+        data = read_upload(file)
+        suffix = os.path.splitext(file.filename or "")[1] or ".mp4"
+        fd, path = tempfile.mkstemp(suffix=suffix, prefix="openmoderate-")
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+
+        def work(on_progress: Callable[[float, str], None]) -> dict:
+            try:
+                on_progress(2, "Preparando video")
+                return moderate_video_at_path(
+                    path,
+                    file.filename,
+                    fps=fps,
+                    sample_interval=sample_interval,
+                    min_frames=min_frames,
+                    stop_on_violation=stop_on_violation,
+                    sample_strategy=sample_strategy.value,
+                    segment_thumbnails=segment_thumbnails,
+                    thumbnail_max_px=thumbnail_max_px,
+                    on_progress=on_progress,
+                )
+            finally:
+                if os.path.exists(path):
+                    os.unlink(path)
+
+        return moderation_sse_response(work)
 
     @app.post("/v1/moderate/video/youtube", dependencies=[Depends(require_key)])
     def moderate_youtube_video(

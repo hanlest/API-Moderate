@@ -31,6 +31,8 @@ Interactive API docs are served at `http://localhost:8000/docs`.
 | `POST /v1/moderate/batch` | multipart field `files` (repeat it) | `{"results": [...]}`; unreadable files get an `error` entry |
 | `POST /v1/moderate/json` | `{"image_base64": "..."}` or `{"url": "..."}` | one result |
 | `POST /v1/moderate/video` | multipart field `file`; query `fps`, `min_frames`, `stop_on_violation` | timestamped `segments` |
+| `POST /v1/moderate/video/stream` | same as video upload | `text/event-stream`: `progress` events with `percent`, then `done` with full JSON |
+| `POST /v1/moderate/image/stream` | same as image upload | SSE progress for image moderation |
 | `POST /v1/moderate/video/youtube` | JSON `{"url": "https://www.youtube.com/watch?v=..."}`; same query params; needs `pip install "openmoderate[youtube]"` | same as video upload |
 
 ```bash

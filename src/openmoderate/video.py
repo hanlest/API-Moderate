@@ -18,6 +18,7 @@ from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from collections.abc import Callable
 from typing import IO, TYPE_CHECKING, Any, Literal, Union
 
 SampleStrategy = Literal["linear", "tree"]
@@ -664,6 +665,7 @@ def analyze_video(
     segment_thumbnails: bool = True,
     thumbnail_max_px: int = 320,
     sample_strategy: SampleStrategy = "linear",
+    on_progress: Callable[[float, str], None] | None = None,
 ) -> VideoModerationResult:
     """Implementation of `openmoderate.Moderator.analyze_video`."""
     if fps <= 0:
@@ -721,6 +723,12 @@ def analyze_video(
         est_frames=est_frames,
         sample_strategy=sample_strategy,
     )
+
+    def emit_progress(percent: float, message: str) -> None:
+        if on_progress is not None:
+            on_progress(min(100.0, max(0.0, percent)), message)
+
+    emit_progress(1.0, "Iniciando análisis de video")
     from openmoderate.ocr import ocr_on_video, tesseract_available
 
     if ocr_on_video() and not tesseract_available():
@@ -773,6 +781,16 @@ def analyze_video(
                         time_s=float(max(times)),
                         max_duration=max_duration,
                     )
+                    if est_frames > 0:
+                        pct = min(99.0, 100.0 * len(times) / est_frames)
+                    elif max_duration and max_duration > 0:
+                        pct = min(99.0, 100.0 * float(max(times)) / max_duration)
+                    else:
+                        pct = min(99.0, len(times) * 2.0)
+                    emit_progress(
+                        pct,
+                        f"Analizando muestra {len(times)}/{est_frames}",
+                    )
                 if stop_on_violation and item is not None and segments_so_far():
                     stopped = True
                     frames.close()
@@ -785,6 +803,7 @@ def analyze_video(
     )
     segments = segments_so_far()
     log_video_done(frames_done=len(times), duration=info.duration, stopped_early=stopped)
+    emit_progress(100.0, "Análisis de video completado")
     peaks = score_matrix.max(axis=0) if len(rows) else np.zeros(len(names))
     labels: list[Label] = []
     for j, (s, p) in enumerate(zip(specs, peaks)):
